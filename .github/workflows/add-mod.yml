@@ -1,0 +1,65 @@
+name: Add mod
+on:
+  workflow_dispatch:
+    inputs:
+      mods:
+        description: "Modrinth mod names or links, separated by spaces (e.g. sodium iris)"
+        required: true
+      who:
+        description: "Who gets it"
+        type: choice
+        options: [everyone, client, server]
+        default: everyone
+permissions:
+  contents: write
+jobs:
+  add:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download from Modrinth (with required dependencies)
+        env:
+          MODS: ${{ inputs.mods }}
+          WHO: ${{ inputs.who }}
+          MC: "26.3"
+        run: |
+          set -uo pipefail
+          shopt -s nullglob
+          dir=mods; [ "$WHO" = everyone ] || dir="mods/$WHO"
+          mkdir -p "$dir"
+          queue=(); for m in $MODS; do m="${m%/}"; queue+=("top:${m##*/}"); done
+          seen=" "; failed=0
+          while [ ${#queue[@]} -gt 0 ]; do
+            item="${queue[0]}"; queue=("${queue[@]:1}")
+            kind="${item%%:*}"; slug="${item#*:}"
+            case "$seen" in *" $slug "*) continue;; esac; seen="$seen$slug "
+            json=$(curl -fsSL -G "https://api.modrinth.com/v2/project/$slug/version" \
+              --data-urlencode 'loaders=["fabric"]' --data-urlencode "game_versions=[\"$MC\"]") || json="[]"
+            if [ "$(echo "$json" | jq 'length')" = 0 ]; then
+              echo "::error::No Fabric $MC version of '$slug' on Modrinth"; failed=1; continue
+            fi
+            file=$(echo "$json" | jq -c '.[0].files | (map(select(.primary))[0] // .[0])')
+            url=$(echo "$file" | jq -r .url); name=$(echo "$file" | jq -r .filename)
+            tmp="$RUNNER_TEMP/$name"
+            curl -fsSL -o "$tmp" "$url" || { echo "::error::Download of $name failed"; failed=1; continue; }
+            newid=$(unzip -p "$tmp" fabric.mod.json 2>/dev/null | jq -r .id 2>/dev/null)
+            # Find older versions of the same mod already in the repo
+            target="$dir"; olds=()
+            for f in mods/*.jar mods/client/*.jar mods/server/*.jar; do
+              oid=$(unzip -p "$f" fabric.mod.json 2>/dev/null | jq -r .id 2>/dev/null)
+              if [ -n "$newid" ] && [ "$newid" != null ] && [ "$oid" = "$newid" ]; then
+                olds+=("$f")
+                [ "$kind" = dep ] && target="$(dirname "$f")"   # dependencies stay where they already are
+              fi
+            done
+            for f in "${olds[@]}"; do [ "$f" = "$target/$name" ] || { git rm -q "$f"; echo "Removed old $f"; }; done
+            mv "$tmp" "$target/$name"; echo "Added $target/$name"
+            for dep in $(echo "$json" | jq -r '.[0].dependencies[] | select(.dependency_type=="required") | .project_id // empty'); do
+              queue+=("dep:$dep")
+            done
+          done
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add mods
+          git commit -m "Add mods: $MODS" && git push || echo "Nothing new to add"
+          exit $failed
