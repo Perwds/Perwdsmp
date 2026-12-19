@@ -1,0 +1,1 @@
+Drop mod .jar files in this folder. Everyone with GitHub Mod Sync gets them on their next launch. mods/client = players only, mods/server = server only. Delete a jar here to remove it from everyone's game.
